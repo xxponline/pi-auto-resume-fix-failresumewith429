@@ -1,0 +1,29 @@
+{
+  "name": "pi-auto-resume",
+  "version": "1.0.0",
+  "description": "Pi coding agent extension that auto-resumes on token limits, rate limits, and provider plan exhaustion",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "coding-agent",
+    "auto-resume",
+    "token-limit",
+    "rate-limit"
+  ],
+  "author": "kasaiarashi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kasaiarashi/pi-auto-resume.git"
+  },
+  "files": [
+    "auto-resume-on-token-limit.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./auto-resume-on-token-limit.ts"
+    ]
+  }
+}
