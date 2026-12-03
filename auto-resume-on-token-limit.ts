@@ -9,8 +9,27 @@
  * 4. PLAN LIMITS: Quota/billing exhaustion errors (Claude Pro, OpenCode, etc.)
  * 5. CONTEXT OVERFLOW: ( defers to Pi's built-in auto-compaction)
  *
- * For rate limits and plan exhaustion, the extension waits and retries automatically.
- * For token limits and incomplete tool calls, it sends a continuation prompt.
+ * ---------------------------------------------------------------------------
+ * FORK NOTE (pi-auto-resume-xxp) — 429 fake-retry fix, see Docs/implementation-plan.md
+ *
+ * Upstream had two defects that made every promised retry a lie:
+ *   A) All retry paths slept inside event handlers and then gated on ctx.isIdle(),
+ *      which is always false while a run is active (message_end /
+ *      after_provider_response both fire mid-run) -> the followUp was dead code.
+ *      The 60s sleep also blocked the event stream / error propagation.
+ *   B) The same failure was counted twice (after_provider_response + message_end).
+ *
+ * This fork moves retry execution to `agent_settled` (where isIdle() is true):
+ *   - Failure handlers classify, count once (pending flag dedup), notify, and
+ *     return IMMEDIATELY — no sleep, no isIdle gate.
+ *   - `agent_settled` is the scheduler: it registers a setTimeout for the
+ *     pending retry and returns at once (does not block settle broadcast).
+ *   - The timer callback re-checks ctx.isIdle(); if the user has taken over it
+ *     silently abandons the retry. aborted=true (Esc) never schedules.
+ *   - before_agent_start (genuine user input) cancels any pending retry.
+ *
+ * Config keys are unchanged from upstream; settings.json needs no edits.
+ * ---------------------------------------------------------------------------
  *
  * Configuration via settings.json:
  * {
@@ -34,7 +53,7 @@
  * Or install to ~/.pi/agent/extensions/ for auto-discovery.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 interface RateLimitConfig {
   /** Whether to handle rate limits (default: true) */
@@ -73,6 +92,27 @@ const DEFAULT_CONFIG: AutoResumeConfig = {
     maxDelayMs: 3600000, // 1 hour
   },
 };
+
+// Follow-up sent after a rate limited request. Also used to recognize our own
+// runs in before_agent_start (so they don't reset the retry state).
+const RATE_LIMIT_FOLLOW_UP =
+  "The previous request was rate limited. Please continue with your task.";
+
+// Follow-up sent when output was cut off mid-tool-call.
+const INCOMPLETE_TOOL_CALL_PROMPT =
+  "Your previous response was cut off mid-tool-call. Please complete the tool call you were making, or if you were finished with tool calls, provide your final response.";
+
+/**
+ * A retry that has been counted/notified but not yet executed.
+ * - "rateLimit": schedule RATE_LIMIT_FOLLOW_UP after delayMs (backoff / retry-after)
+ * - "resume":    schedule `prompt` after config.delayMs (truncation continuation)
+ * - "none":      failure already reported (budget exhausted); settle must not
+ *                schedule anything and must not emit the completion notice.
+ */
+type PendingRetry =
+  | { kind: "rateLimit"; delayMs: number; prompt: string }
+  | { kind: "resume"; delayMs: number; prompt: string }
+  | { kind: "none" };
 
 // Patterns that indicate provider plan/rate limits
 const RATE_LIMIT_PATTERNS = [
@@ -126,10 +166,19 @@ const BILLING_LIMIT_PATTERNS = [
 
 export default function (pi: ExtensionAPI) {
   let resumeCount = 0;
-  let rateLimitRetryCount = 0;
+  let rateLimitAttempt = 0;
   let config: AutoResumeConfig = { ...DEFAULT_CONFIG };
   let lastResumedMessageId: string | null = null;
-  let lastRateLimitTime: number = 0;
+  /** Delay of the last scheduled rate-limit wait; used by the exhausted message. */
+  let lastRateLimitDelayMs = 0;
+  /**
+   * The single pending retry for the current failure episode.
+   * Set by failure handlers, consumed by agent_settled's timer, cleared by
+   * user input (before_agent_start), session boundaries, or abort.
+   */
+  let pending: PendingRetry | null = null;
+  /** Single timer handle — always clearTimeout before re-arming. */
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Load config from settings
   const loadConfig = () => {
@@ -180,66 +229,142 @@ export default function (pi: ExtensionAPI) {
     return `${Math.round(ms / 3600000 * 10) / 10}h`;
   };
 
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  /** Cancel any scheduled retry and forget the pending failure. */
+  const resetPending = () => {
+    clearRetryTimer();
+    pending = null;
+  };
+
+  /**
+   * Record one rate-limit failure: count it (once — dedup against the pending
+   * flag so after_provider_response(429) and message_end(error) for the same
+   * failure only count/notified once), notify immediately, mark pending.
+   * Never sleeps; agent_settled does the scheduling.
+   */
+  const handleRateLimitFailure = (
+    ctx: ExtensionContext,
+    retryAfterSeconds: number | null
+  ) => {
+    // Same failure already recorded (second signal), or budget already spent.
+    if (pending && pending.kind !== "resume") return;
+    // A pending truncation resume is superseded by this rate-limit failure.
+    if (pending?.kind === "resume") {
+      resumeCount = Math.max(0, resumeCount - 1);
+      lastResumedMessageId = null;
+    }
+
+    rateLimitAttempt++;
+
+    if (rateLimitAttempt > config.rateLimit.maxRetries) {
+      pending = { kind: "none" };
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `自动重试 ${config.rateLimit.maxRetries} 次用尽（最后一次等待 ${formatDelay(
+            lastRateLimitDelayMs
+          )} 未恢复），请检查配额或 /model 切换`,
+          "error"
+        );
+      }
+      return;
+    }
+
+    const delayMs =
+      retryAfterSeconds && retryAfterSeconds > 0
+        ? retryAfterSeconds * 1000
+        : calculateDelay(rateLimitAttempt);
+    lastRateLimitDelayMs = delayMs;
+    pending = { kind: "rateLimit", delayMs, prompt: RATE_LIMIT_FOLLOW_UP };
+
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        `限流 (429)，${formatDelay(delayMs)} 后自动重试 (${rateLimitAttempt}/${config.rateLimit.maxRetries})`,
+        "warning"
+      );
+    }
+  };
+
+  /**
+   * Arm the timer for the pending retry. Registered from agent_settled and
+   * returns immediately — the settle event is never blocked.
+   */
+  const scheduleRetry = (ctx: ExtensionContext, p: PendingRetry) => {
+    if (p.kind === "none") return;
+    clearRetryTimer(); // single handle: never stack timers
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void (async () => {
+        if (pending !== p) return; // cancelled while waiting (user input / shutdown)
+        pending = null;
+        if (!config.enabled) return;
+        if (p.kind === "rateLimit" && !config.rateLimit.enabled) return;
+        try {
+          // User has taken over (new run / compaction) -> silently abandon.
+          if (!ctx.isIdle()) return;
+          await ctx.sendUserMessage(p.prompt, { deliverAs: "followUp" });
+        } catch (error) {
+          if (p.kind === "resume") {
+            resumeCount = Math.max(0, resumeCount - 1);
+            lastResumedMessageId = null;
+          }
+          try {
+            if (ctx.hasUI) {
+              ctx.ui.notify(
+                `Auto-retry failed: ${error instanceof Error ? error.message : String(error)}`,
+                "error"
+              );
+            }
+          } catch {
+            // ctx went stale (reload/session switch) — nothing to report to.
+          }
+        }
+      })();
+    }, p.delayMs);
+  };
+
+  /** True when a before_agent_start user prompt is one of our own follow-ups. */
+  const isOwnFollowUpPrompt = (prompt: string): boolean =>
+    prompt === RATE_LIMIT_FOLLOW_UP ||
+    prompt === INCOMPLETE_TOOL_CALL_PROMPT ||
+    prompt === config.continuePrompt;
+
   // Reset counters on new session
   pi.on("session_start", async (_event, _ctx) => {
+    resetPending();
     resumeCount = 0;
-    rateLimitRetryCount = 0;
+    rateLimitAttempt = 0;
     lastResumedMessageId = null;
-    lastRateLimitTime = 0;
+    lastRateLimitDelayMs = 0;
     loadConfig();
   });
 
-  // Handle HTTP 429 responses (rate limiting)
+  // Clear any armed timer when the session goes away (reload / quit / switch).
+  // The runner is discarded on reload, but a setTimeout would survive it.
+  pi.on("session_shutdown", async (_event, _ctx) => {
+    resetPending();
+  });
+
+  // Handle HTTP 429 responses (rate limiting).
+  // Fork: classify + count + notify + return immediately. No sleep, no isIdle
+  // gate — scheduling happens on agent_settled.
   pi.on("after_provider_response", async (event, ctx) => {
     if (!config.enabled || !config.rateLimit.enabled) return;
 
     if (event.status === 429) {
       const retryAfterHeader = event.headers["retry-after"];
-      const retryAfterSeconds = retryAfterHeader ? parseInt(retryAfterHeader, 10) : null;
-      const delayMs = retryAfterSeconds
-        ? retryAfterSeconds * 1000
-        : calculateDelay(rateLimitRetryCount + 1);
-
-      rateLimitRetryCount++;
-      lastRateLimitTime = Date.now();
-
-      if (rateLimitRetryCount > config.rateLimit.maxRetries) {
-        if (ctx.hasUI) {
-          ctx.ui.notify(
-            `Rate limit: max retries (${config.rateLimit.maxRetries}) exhausted. Please wait or switch provider.`,
-            "error"
-          );
-        }
-        return;
-      }
-
-      if (ctx.hasUI) {
-        const delayStr = formatDelay(delayMs);
-        ctx.ui.notify(
-          `Rate limited (429). Waiting ${delayStr} before retry... (${rateLimitRetryCount}/${config.rateLimit.maxRetries})`,
-          "warning"
-        );
-      }
-
-      // Wait for the delay
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-
-      // Pi's built-in retry should handle the actual retry
-      // But if it doesn't, we can send a continue message
-      if (ctx.isIdle()) {
-        try {
-          await ctx.sendUserMessage(
-            "The previous request was rate limited. Please continue with your task.",
-            { deliverAs: "followUp" }
-          );
-        } catch (error) {
-          // Ignore - Pi's retry should handle this
-        }
-      }
+      const parsed = retryAfterHeader ? parseInt(retryAfterHeader, 10) : null;
+      handleRateLimitFailure(ctx, parsed !== null && !Number.isNaN(parsed) ? parsed : null);
     }
   });
 
-  // Detect truncated responses and provider errors
+  // Detect truncated responses and provider errors.
+  // Fork: failure paths only set `pending` and return; no sleep, no isIdle gate.
   pi.on("message_end", async (event, ctx) => {
     if (!config.enabled) return;
 
@@ -276,6 +401,7 @@ export default function (pi: ExtensionAPI) {
 
     // Handle context overflow - let Pi's built-in compaction handle it
     if (isContextOverflow) {
+      resetPending(); // compaction owns this — never schedule our retry
       if (ctx.hasUI) {
         ctx.ui.notify("Context overflow detected. Pi will attempt auto-compaction.", "info");
       }
@@ -284,6 +410,7 @@ export default function (pi: ExtensionAPI) {
 
     // Handle billing limits - these require user action
     if (isBillingLimit) {
+      resetPending(); // needs user action — never schedule our retry
       if (ctx.hasUI) {
         ctx.ui.notify(
           `Provider billing/quota limit reached: "${message.errorMessage}"\nPlease upgrade your plan or switch provider with /model`,
@@ -293,7 +420,8 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    // Handle rate limits from message_end (some providers report here instead of HTTP 429)
+    // Handle rate limits from message_end (some providers report here instead of HTTP 429).
+    // Dedup: if after_provider_response already recorded this failure, this is a no-op.
     if (isRateLimit) {
       if (!config.rateLimit.enabled) {
         if (ctx.hasUI) {
@@ -304,43 +432,22 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
-
-      rateLimitRetryCount++;
-
-      if (rateLimitRetryCount > config.rateLimit.maxRetries) {
-        if (ctx.hasUI) {
-          ctx.ui.notify(
-            `Rate limit: max retries (${config.rateLimit.maxRetries}) exhausted.`,
-            "error"
-          );
-        }
-        return;
-      }
-
-      const delayMs = calculateDelay(rateLimitRetryCount);
-
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `Rate limit detected. Waiting ${formatDelay(delayMs)} before retry... (${rateLimitRetryCount}/${config.rateLimit.maxRetries})`,
-          "warning"
-        );
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-
-      if (ctx.isIdle()) {
-        try {
-          await ctx.sendUserMessage(
-            "The previous request was rate limited. Please continue with your task.",
-            { deliverAs: "followUp" }
-          );
-        } catch (error) {
-          if (ctx.hasUI) {
-            ctx.ui.notify(`Retry failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-          }
-        }
-      }
+      handleRateLimitFailure(ctx, null);
       return;
+    }
+
+    // A non-error assistant message means the provider responded: any pending
+    // rate-limit episode is over (fork: 成功 message_end 清 pending + 清 attempt).
+    if (!isProviderError) {
+      if (pending?.kind === "resume") {
+        // A later message completed cleanly — the truncation needs no resume.
+        pending = null;
+        resumeCount = Math.max(0, resumeCount - 1);
+        lastResumedMessageId = null;
+      } else if (pending) {
+        pending = null;
+      }
+      rateLimitAttempt = 0;
     }
 
     // If not a truncation or incomplete tool call, nothing to do
@@ -358,22 +465,25 @@ export default function (pi: ExtensionAPI) {
           "warning"
         );
       }
+      // "none" tells agent_settled to schedule nothing and skip the
+      // completion notice (otherwise "limit reached" would be followed
+      // by a misleading "Auto-resume completed").
+      pending = { kind: "none" };
       return;
     }
 
-    // Don't resume the same message twice
+    // Don't resume the same message twice; don't double-set an already pending resume
     if (lastResumedMessageId === message.timestamp?.toString()) {
       return;
     }
-
-    // Check if agent is idle
-    if (!ctx.isIdle()) {
+    if (pending?.kind === "resume") {
       return;
     }
 
-    // Increment counter
+    // Fork: increment + notify + set pending, then return at once.
+    // The continuation runs from agent_settled's timer (isIdle() is true there).
     resumeCount++;
-    lastResumedMessageId = message.timestamp?.toString();
+    lastResumedMessageId = message.timestamp?.toString() ?? null;
 
     const reason = isTruncated
       ? "token limit (max_tokens)"
@@ -386,37 +496,34 @@ export default function (pi: ExtensionAPI) {
       );
     }
 
-    // Delay to let turn settle
-    await new Promise((resolve) => setTimeout(resolve, config.delayMs));
+    const prompt = isIncompleteToolCall ? INCOMPLETE_TOOL_CALL_PROMPT : config.continuePrompt;
+    pending = { kind: "resume", delayMs: config.delayMs, prompt };
+  });
 
-    if (!ctx.isIdle()) {
+  /**
+   * Fork: the scheduling hub.
+   * - Runs after `_isAgentRunActive` was cleared, so ctx.isIdle() is true here
+   *   (unlike message_end / after_provider_response).
+   * - aborted=true (Esc) = user cancelled -> never retry.
+   * - pending "none" = failure already reported -> just consume it.
+   * - Otherwise arm the timer and return at once (never block settle broadcast).
+   * - With nothing pending, a resume chain that finished -> completion notice.
+   */
+  pi.on("agent_settled", async (event, ctx) => {
+    if (event.aborted) {
+      resetPending();
       return;
     }
 
-    // Choose continuation prompt
-    const continuePrompt = isIncompleteToolCall
-      ? "Your previous response was cut off mid-tool-call. Please complete the tool call you were making, or if you were finished with tool calls, provide your final response."
-      : config.continuePrompt;
-
-    try {
-      await ctx.sendUserMessage(continuePrompt, { deliverAs: "followUp" });
-    } catch (error) {
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `Auto-resume failed: ${error instanceof Error ? error.message : String(error)}`,
-          "error"
-        );
-      }
-      resumeCount--;
-      lastResumedMessageId = null;
+    if (pending && pending.kind !== "none") {
+      const p = pending;
+      scheduleRetry(ctx, p);
+      return;
     }
-  });
 
-  // Reset rate limit counter when things are going well
-  pi.on("agent_settled", async (_event, ctx) => {
-    // Reset rate limit counter after successful completion
-    if (rateLimitRetryCount > 0) {
-      rateLimitRetryCount = 0;
+    if (pending && pending.kind === "none") {
+      pending = null;
+      return;
     }
 
     // Log token limit resume completion
@@ -430,10 +537,19 @@ export default function (pi: ExtensionAPI) {
   });
 
   // Add system prompt guidance
+  // Fork: before_agent_start cancels a pending retry when a GENUINE new user
+  // message arrives (the user has taken over). Our own follow-ups are
+  // recognized by prompt text and must NOT reset the retry state — otherwise
+  // the maxResumes budget would reset on every continuation.
   pi.on("before_agent_start", async (event, _ctx) => {
-    // Reset resume counter on new user message
-    resumeCount = 0;
-    lastResumedMessageId = null;
+    const isOwnFollowUp =
+      event.messageType === "user" && isOwnFollowUpPrompt(event.prompt);
+
+    if (!isOwnFollowUp) {
+      resetPending();
+      resumeCount = 0;
+      lastResumedMessageId = null;
+    }
 
     if (!config.enabled) return;
 
@@ -442,7 +558,7 @@ export default function (pi: ExtensionAPI) {
 ## Auto-Resume Behavior
 When your response is cut off due to token limits, you will receive a continuation message. When this happens:
 - Do NOT repeat any content you already wrote
-- Continue exactly from where you left off
+- Continue exactly where you left off
 - If you were in the middle of a tool call, complete it
 - If you were writing code, continue from the last line
 - Keep the same style and format as before
@@ -453,6 +569,15 @@ When your response is cut off due to token limits, you will receive a continuati
       systemPrompt: event.systemPrompt + autoResumeGuidance,
     };
   });
+
+  const describePending = (): string => {
+    if (!pending) return "none";
+    if (pending.kind === "none") return "exhausted (no retry scheduled)";
+    const when = formatDelay(pending.delayMs);
+    return pending.kind === "rateLimit"
+      ? `rate-limit retry in ${when}`
+      : `truncation resume in ${when}`;
+  };
 
   // Register commands
   pi.registerCommand("auto-resume", {
@@ -465,7 +590,8 @@ When your response is cut off due to token limits, you will receive a continuati
           `Auto-Resume Status:\n` +
             `  Enabled: ${config.enabled ? "yes" : "no"}\n` +
             `  Token limit resumes: ${resumeCount}/${config.maxResumes}\n` +
-            `  Rate limit retries: ${rateLimitRetryCount}/${config.rateLimit.maxRetries}\n` +
+            `  Rate limit attempts: ${rateLimitAttempt}/${config.rateLimit.maxRetries}\n` +
+            `  Pending retry: ${describePending()}\n` +
             `  Rate limit handling: ${config.rateLimit.enabled ? "enabled" : "disabled"}\n` +
             `  Delay: ${config.delayMs}ms\n` +
             `  Rate limit base delay: ${formatDelay(config.rateLimit.baseDelayMs)}`,
@@ -482,14 +608,17 @@ When your response is cut off due to token limits, you will receive a continuati
 
       if (subcommand === "off" || subcommand === "disable") {
         config.enabled = false;
+        resetPending();
         ctx.ui.notify("Auto-resume disabled", "info");
         return;
       }
 
       if (subcommand === "reset") {
+        resetPending();
         resumeCount = 0;
-        rateLimitRetryCount = 0;
+        rateLimitAttempt = 0;
         lastResumedMessageId = null;
+        lastRateLimitDelayMs = 0;
         ctx.ui.notify("Auto-resume counters reset", "info");
         return;
       }

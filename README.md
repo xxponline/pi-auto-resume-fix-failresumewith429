@@ -2,6 +2,39 @@
 
 A [Pi coding agent](https://pi.dev) extension that automatically resumes when responses are interrupted by token limits, rate limits, or provider plan exhaustion.
 
+> **This is a fork** (`pi-auto-resume-xxp`) of [kasaiarashi/pi-auto-resume](https://github.com/kasaiarashi/pi-auto-resume),
+> fixing the 429 "fake retry" bug. See [Fork Differences](#fork-differences) below and
+> `Docs/implementation-plan.md` for the full design.
+
+## Fork Differences
+
+Upstream promised `Waiting 1m before retry... (1/3)` but the retry never ran: the sleep
+happened inside the event handler while the agent run was still active, and the follow-up
+was gated on `ctx.isIdle()` which is `false` for the entire run — so it waited 60s and
+failed for real. The same failure was also counted twice (`after_provider_response` +
+`message_end`).
+
+This fork keeps the config surface identical (no `settings.json` changes needed) and
+changes only the retry **timing**:
+
+| | Upstream | This fork |
+|---|---|---|
+| Failure handler (`after_provider_response` 429 / `message_end` error) | notify + **sleep in-handler** + `isIdle()` gate (dead code) | classify, count once (pending-flag dedup), notify, **return immediately** |
+| Retry execution | never happened | `agent_settled` arms a `setTimeout`; callback re-checks `ctx.isIdle()` and sends the follow-up |
+| Truncation / incomplete-tool-call resume | same dead `isIdle()` gate | same settle-scheduled timer path — now actually works |
+| Double counting | 429 + `message_end` both incremented | single `pending` flag; first signal wins |
+| Exhausted message | `Waiting ... before retry` with no retry | `自动重试 N 次用尽（最后一次等待 Xs 未恢复）…` |
+| User takes over during wait | n/a | pending retry cancelled on `before_agent_start`; timer callback also abandons silently if not idle |
+| Esc / abort | n/a | `agent_settled { aborted: true }` never schedules |
+| Reload / session switch | timer could leak | `session_shutdown` clears the armed timer |
+
+Known trade-off (documented in the plan): a provider whose `insufficient_quota` really
+means hard quota exhaustion will be retried 3 times (~60s+120s+240s at defaults) before
+the honest exhaustion message.
+
+Run the behavior tests with `node tests/smoke.test.mjs` (requires `jiti`, already present
+in a pi installation).
+
 ## The Problem
 
 When working with AI coding assistants, your workflow gets interrupted by:
