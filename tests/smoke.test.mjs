@@ -23,7 +23,14 @@ const EXT_PATH = path.join(
 function makeFakePi() {
   const handlers = new Map(); // event -> [handler]
   const commands = new Map();
+  const sentMessages = [];
   const pi = {
+    // Mirrors the real ExtensionAPI: sendUserMessage lives on pi, NOT on ctx.
+    // (Upstream + first fork revision called ctx.sendUserMessage -> TypeError
+    //  at runtime; keeping the mock shape faithful catches that class of bug.)
+    async sendUserMessage(text, opts) {
+      sentMessages.push({ text, opts });
+    },
     on(event, handler) {
       const list = handlers.get(event) ?? [];
       list.push(handler);
@@ -44,13 +51,13 @@ function makeFakePi() {
     },
     handlers,
     commands,
+    sentMessages,
   };
   return pi;
 }
 
 function makeCtx({ idle = true } = {}) {
   const notifications = [];
-  const sentMessages = [];
   const ctx = {
     hasUI: true,
     ui: {
@@ -59,11 +66,9 @@ function makeCtx({ idle = true } = {}) {
       },
     },
     isIdle: () => idle,
-    async sendUserMessage(text, opts) {
-      sentMessages.push({ text, opts });
-    },
+    // NOTE: deliberately NO sendUserMessage here — the real ExtensionContext
+    // doesn't have it. The extension must call pi.sendUserMessage().
     notifications,
-    sentMessages,
     setIdle(v) {
       ctx.isIdle = () => v;
     },
@@ -124,15 +129,15 @@ console.log("scenario 1: 429 via after_provider_response — notify now, retry a
   // At agent_settled pi has cleared _isAgentRunActive -> isIdle() true.
   ctx.setIdle(true);
   await pi.emit({ type: "agent_settled", aborted: false }, ctx);
-  check("no message sent at settle time (timer armed only)", ctx.sentMessages.length === 0);
+  check("no message sent at settle time (timer armed only)", pi.sentMessages.length === 0);
 
   await sleep(80); // baseDelayMs = 50
-  check("followUp sent after delay", ctx.sentMessages.length === 1, JSON.stringify(ctx.sentMessages));
+  check("followUp sent after delay", pi.sentMessages.length === 1, JSON.stringify(pi.sentMessages));
   check(
     "followUp text contains 'previous request was rate limited'",
-    /previous request was rate limited/.test(ctx.sentMessages[0]?.text ?? "")
+    /previous request was rate limited/.test(pi.sentMessages[0]?.text ?? "")
   );
-  check("deliverAs followUp", ctx.sentMessages[0]?.opts?.deliverAs === "followUp");
+  check("deliverAs followUp", pi.sentMessages[0]?.opts?.deliverAs === "followUp");
 }
 
 // ===========================================================================
@@ -175,7 +180,7 @@ console.log("scenario 3: Esc (aborted) never schedules a retry");
   await pi.emit({ type: "after_provider_response", status: 429, headers: {} }, ctx);
   await pi.emit({ type: "agent_settled", aborted: true }, ctx);
   await sleep(80);
-  check("no followUp after abort", ctx.sentMessages.length === 0, JSON.stringify(ctx.sentMessages));
+  check("no followUp after abort", pi.sentMessages.length === 0, JSON.stringify(pi.sentMessages));
 }
 
 // ===========================================================================
@@ -190,7 +195,7 @@ console.log("scenario 4: user takes over during wait -> silently abandoned");
   ctx.setIdle(true); // user starts a new run before the timer fires
   ctx.setIdle(false);
   await sleep(80);
-  check("no followUp when user took over", ctx.sentMessages.length === 0, JSON.stringify(ctx.sentMessages));
+  check("no followUp when user took over", pi.sentMessages.length === 0, JSON.stringify(pi.sentMessages));
 }
 
 // ===========================================================================
@@ -212,18 +217,18 @@ console.log("scenario 5: budget exhaustion -> honest message, no 'Waiting before
       );
       // Wait for this cycle's followUp to fire before the next failure —
       // in real pi a new 429 implies a new run, i.e. the timer already fired.
-      const sent = ctx.sentMessages.length;
+      const sent = pi.sentMessages.length;
       const t0 = Date.now();
-      while (ctx.sentMessages.length === sent && Date.now() - t0 < 500) await sleep(5);
-      check(`cycle ${i} followUp fired`, ctx.sentMessages.length === sent + 1);
+      while (pi.sentMessages.length === sent && Date.now() - t0 < 500) await sleep(5);
+      check(`cycle ${i} followUp fired`, pi.sentMessages.length === sent + 1);
     }
   }
   const last = ctx.notifications.at(-1);
   check("exhausted message is honest", /自动重试 3 次用尽/.test(last?.msg ?? ""), last?.msg);
   check("no fake 'Waiting ... before retry' after exhaustion", !/Waiting .* before retry/.test(last?.msg ?? ""));
-  const sendsAfterExhaustion = ctx.sentMessages.length;
+  const sendsAfterExhaustion = pi.sentMessages.length;
   await sleep(120);
-  check("no further followUp after exhaustion", ctx.sentMessages.length === sendsAfterExhaustion);
+  check("no further followUp after exhaustion", pi.sentMessages.length === sendsAfterExhaustion);
 }
 
 // ===========================================================================
@@ -238,9 +243,9 @@ console.log("scenario 6: backoff 60s*2^(n-1) scaled to test config (50/100/200)"
   for (let i = 1; i <= 3; i++) {
     await pi.emit({ type: "after_provider_response", status: 429, headers: {} }, ctx);
     await pi.emit({ type: "agent_settled", aborted: false }, ctx);
-    const before = ctx.sentMessages.length;
+    const before = pi.sentMessages.length;
     const t0 = Date.now();
-    while (ctx.sentMessages.length === before && Date.now() - t0 < 600) await sleep(5);
+    while (pi.sentMessages.length === before && Date.now() - t0 < 600) await sleep(5);
     stamps.push(Date.now() - t0);
   }  check("delay grows exponentially", stamps[1] > stamps[0] && stamps[2] > stamps[1], JSON.stringify(stamps));
   check("first delay ~50ms", stamps[0] >= 45 && stamps[0] <= 90, String(stamps[0]));
@@ -260,7 +265,7 @@ console.log("scenario 7: retry-after header respected");
   // retry-after "0" -> parsed 0 -> falsy -> falls back to backoff (50ms), not instant
   await pi.emit({ type: "agent_settled", aborted: false }, ctx);
   await sleep(80);
-  check("sends after retry-after/backoff path", ctx.sentMessages.length === 1);
+  check("sends after retry-after/backoff path", pi.sentMessages.length === 1);
 }
 
 // ===========================================================================
@@ -274,7 +279,7 @@ console.log("scenario 8: success message_end clears attempt (next cycle restarts
   await pi.emit({ type: "after_provider_response", status: 429, headers: {} }, ctx);
   await pi.emit({ type: "agent_settled", aborted: false }, ctx);
   await sleep(80);
-  check("first retry sent", ctx.sentMessages.length === 1);
+  check("first retry sent", pi.sentMessages.length === 1);
 
   // run succeeds
   ctx.setIdle(true);
@@ -314,7 +319,7 @@ console.log("scenario 9: truncation resume works (was dead code upstream)");
   ctx.setIdle(true); // run has settled -> isIdle() true again
   await pi.emit({ type: "agent_settled", aborted: false }, ctx);
   await sleep(60); // delayMs = 30
-  check("continuation followUp sent after settle", ctx.sentMessages.length === 1, JSON.stringify(ctx.sentMessages));
+  check("continuation followUp sent after settle", pi.sentMessages.length === 1, JSON.stringify(pi.sentMessages));
 }
 
 // ===========================================================================
@@ -337,14 +342,14 @@ console.log("scenario 10: maxResumes budget honored across own follow-ups");
     if (i <= 3) {
       ctx.setIdle(true);
       await pi.emit({ type: "agent_settled", aborted: false }, ctx);
-      const sent = ctx.sentMessages.length;
+      const sent = pi.sentMessages.length;
       const t0 = Date.now();
-      while (ctx.sentMessages.length === sent && Date.now() - t0 < 500) await sleep(5);
-      check(`resume #${i} sent`, ctx.sentMessages.length === sent + 1, String(ctx.sentMessages.length));
+      while (pi.sentMessages.length === sent && Date.now() - t0 < 500) await sleep(5);
+      check(`resume #${i} sent`, pi.sentMessages.length === sent + 1, String(pi.sentMessages.length));
       ctx.setIdle(false); // own followUp run is active again
       // simulate our own followUp run: before_agent_start with our prompt
       await pi.emit(
-        { type: "before_agent_start", messageType: "user", prompt: ctx.sentMessages.at(-1).text, systemPrompt: "SP" },
+        { type: "before_agent_start", messageType: "user", prompt: pi.sentMessages.at(-1).text, systemPrompt: "SP" },
         ctx
       );
     } else {
@@ -357,9 +362,9 @@ console.log("scenario 10: maxResumes budget honored across own follow-ups");
     /Auto-resume limit reached \(3 resumes\)/.test(ctx.notifications.at(-1)?.msg ?? ""),
     ctx.notifications.at(-1)?.msg
   );
-  const sent = ctx.sentMessages.length;
+  const sent = pi.sentMessages.length;
   await sleep(60);
-  check("no resume beyond budget", ctx.sentMessages.length === sent);
+  check("no resume beyond budget", pi.sentMessages.length === sent);
 }
 
 // ===========================================================================
@@ -377,7 +382,7 @@ console.log("scenario 11: genuine user input cancels pending retry");
     ctx
   );
   await sleep(80);
-  check("pending retry cancelled by user input", ctx.sentMessages.length === 0, JSON.stringify(ctx.sentMessages));
+  check("pending retry cancelled by user input", pi.sentMessages.length === 0, JSON.stringify(pi.sentMessages));
 }
 
 // ===========================================================================
@@ -404,7 +409,7 @@ console.log("scenario 12: billing error never retries");
   await pi.emit({ type: "agent_settled", aborted: false }, ctx);
   await sleep(80);
   check("billing red-bar shown", /billing\/quota limit reached/.test(ctx.notifications.at(-1)?.msg ?? ""), JSON.stringify(ctx.notifications));
-  check("no retry after billing", ctx.sentMessages.length === 0);
+  check("no retry after billing", pi.sentMessages.length === 0);
 }
 
 // ===========================================================================

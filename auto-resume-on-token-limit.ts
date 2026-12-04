@@ -307,7 +307,9 @@ export default function (pi: ExtensionAPI) {
         try {
           // User has taken over (new run / compaction) -> silently abandon.
           if (!ctx.isIdle()) return;
-          await ctx.sendUserMessage(p.prompt, { deliverAs: "followUp" });
+          // NB: sendUserMessage lives on the ExtensionAPI (pi), NOT on the
+          // event ctx — ExtensionContext has no message-sending methods.
+          await pi.sendUserMessage(p.prompt, { deliverAs: "followUp" });
         } catch (error) {
           if (p.kind === "resume") {
             resumeCount = Math.max(0, resumeCount - 1);
